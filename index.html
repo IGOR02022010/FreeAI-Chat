@@ -1,3 +1,4 @@
+
 <!DOCTYPE html>
 <html lang="ru">
 <head>
@@ -2345,6 +2346,278 @@
       }
 
       initialize();
+    })();
+  </script>
+
+  <script>
+    (function () {
+      "use strict";
+
+      const MODELS = [
+        { id: "gpt-4o-mini", label: "GPT-4o Mini" },
+        { id: "gpt-4o", label: "GPT-4o" },
+        { id: "gemini-2.0-flash", label: "Gemini 2.0 Flash" },
+        { id: "deepseek-chat", label: "DeepSeek Chat" }
+      ];
+
+      const MODEL_IDS = MODELS.map(function (model) {
+        return model.id;
+      });
+
+      const MAX_MESSAGES = 60;
+      const MAX_CONTENT_LENGTH = 50000;
+      const MAX_TOTAL_LENGTH = 200000;
+      const MAX_CONCURRENT = 4;
+
+      let activeRequests = 0;
+
+      function partText(part) {
+        if (typeof part === "string") return part;
+        if (!part || typeof part !== "object") return "";
+
+        if (typeof part.text === "string") return part.text;
+
+        if (
+          part.message &&
+          typeof part.message.content === "string"
+        ) {
+          return part.message.content;
+        }
+
+        if (typeof part.content === "string") return part.content;
+
+        if (
+          Array.isArray(part.choices) &&
+          part.choices[0]
+        ) {
+          const choice = part.choices[0];
+
+          if (
+            choice.delta &&
+            typeof choice.delta.content === "string"
+          ) {
+            return choice.delta.content;
+          }
+
+          if (
+            choice.message &&
+            typeof choice.message.content === "string"
+          ) {
+            return choice.message.content;
+          }
+        }
+
+        return "";
+      }
+
+      function extractText(response) {
+        if (!response) return "";
+        if (typeof response === "string") return response;
+
+        if (
+          Array.isArray(response.message && response.message.content)
+        ) {
+          return response.message.content.map(partText).join("");
+        }
+
+        const direct = partText(response);
+        if (direct) return direct;
+
+        if (Array.isArray(response)) {
+          return response.map(partText).join("");
+        }
+
+        return "";
+      }
+
+      function normalizeMessages(value) {
+        if (!Array.isArray(value)) return [];
+
+        const messages = [];
+        let totalLength = 0;
+
+        for (const item of value) {
+          if (
+            !item ||
+            (item.role !== "system" &&
+              item.role !== "user" &&
+              item.role !== "assistant") ||
+            typeof item.content !== "string"
+          ) {
+            continue;
+          }
+
+          const content = item.content.slice(0, MAX_CONTENT_LENGTH);
+          totalLength += content.length;
+
+          if (totalLength > MAX_TOTAL_LENGTH) break;
+
+          messages.push({
+            role: item.role,
+            content: content
+          });
+
+          if (messages.length >= MAX_MESSAGES) break;
+        }
+
+        return messages;
+      }
+
+      function postBridgeReply(source, origin, payload) {
+        if (!source) return;
+
+        let targetOrigin = "*";
+
+        if (origin && origin !== "null") {
+          try {
+            targetOrigin = origin;
+          } catch (error) {
+            targetOrigin = "*";
+          }
+        }
+
+        const message = Object.assign({
+          __hencoreFreeAI: true
+        }, payload);
+
+        try {
+          source.postMessage(message, targetOrigin);
+        } catch (error) {
+          try {
+            source.postMessage(message, "*");
+          } catch (fallbackError) {
+            // Родительское окно уже закрыто.
+          }
+        }
+      }
+
+      async function handleChat(data) {
+        if (
+          typeof window.puter === "undefined" ||
+          !window.puter.ai ||
+          typeof window.puter.ai.chat !== "function"
+        ) {
+          throw new Error(
+            "Puter.js не загрузился. Проверьте интернет и перезагрузите страницу."
+          );
+        }
+
+        const model =
+          typeof data.model === "string" &&
+          MODEL_IDS.indexOf(data.model) !== -1
+            ? data.model
+            : MODEL_IDS[0];
+
+        const messages = normalizeMessages(data.messages);
+
+        if (!messages.length) {
+          throw new Error("Пустой список сообщений.");
+        }
+
+        if (activeRequests >= MAX_CONCURRENT) {
+          throw new Error(
+            "Слишком много одновременных запросов FreeAI. Повторите позже."
+          );
+        }
+
+        activeRequests++;
+
+        try {
+          const response = await window.puter.ai.chat(messages, {
+            model: model,
+            stream: true
+          });
+
+          if (response && response[Symbol.asyncIterator]) {
+            let answer = "";
+
+            for await (const part of response) {
+              answer += partText(part);
+            }
+
+            if (!answer.trim()) {
+              throw new Error(
+                "Получен пустой ответ. Попробуйте другую модель или повторите запрос."
+              );
+            }
+
+            return {
+              ok: true,
+              text: answer,
+              model: model
+            };
+          }
+
+          const text = extractText(response);
+
+          if (!text.trim()) {
+            throw new Error(
+              "Получен пустой ответ. Попробуйте другую модель или повторите запрос."
+            );
+          }
+
+          return {
+            ok: true,
+            text: text,
+            model: model
+          };
+        } finally {
+          activeRequests--;
+        }
+      }
+
+      window.addEventListener("message", async function (event) {
+        const data = event.data;
+
+        if (!data || data.__hencoreFreeAI !== true) return;
+
+        const fromParent =
+          window.parent &&
+          window.parent !== window &&
+          event.source === window.parent;
+
+        const fromOpener =
+          window.opener &&
+          event.source === window.opener;
+
+        if (!fromParent && !fromOpener) return;
+
+        const id = data.id;
+
+        if (data.action === "ping") {
+          postBridgeReply(event.source, event.origin, {
+            id: id,
+            ok: true,
+            ready: true,
+            models: MODELS
+          });
+          return;
+        }
+
+        if (data.action === "chat") {
+          try {
+            const result = await handleChat(data);
+            postBridgeReply(event.source, event.origin, Object.assign({
+              id: id
+            }, result));
+          } catch (error) {
+            postBridgeReply(event.source, event.origin, {
+              id: id,
+              ok: false,
+              error:
+                error && error.message
+                  ? error.message
+                  : String(error)
+            });
+          }
+        }
+      });
+
+      window.HENCORE_FREEAI_BRIDGE = {
+        models: MODELS.slice(),
+        ready: true,
+        chat: handleChat
+      };
     })();
   </script>
 </body>
