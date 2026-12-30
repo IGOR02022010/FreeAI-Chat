@@ -5,7 +5,27 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
+<script>
+	(function () {
+  'use strict';
 
+  if (window.parent === window) {
+    console.log('[HENCORE Focus] Приложение открыто отдельно.');
+    return;
+  }
+
+  document.addEventListener('pointerdown', function (event) {
+    if (!event.isTrusted) return;
+
+    window.parent.postMessage(
+      { type: 'hencore:iframe-pointerdown' },
+      '*'
+    );
+  }, true);
+
+  console.log('[HENCORE Focus] Скрипт приложения загружен.');
+})();
+</script>
   <title>FreeAI Chat — чат с нейросетями для HENCORE OS</title>
 
   <style>
